@@ -97,6 +97,10 @@ scripts/bundle-macos.sh --universal
 
 echo "==> Signing with $SIGN_ID"
 # Hardened runtime + secure timestamp are required for notarization.
+# Nested binaries first (the DuckDB 1.x helper), then the bundle.
+codesign --force --options runtime --timestamp \
+  --entitlements scripts/DuckPlus.entitlements \
+  --sign "$SIGN_ID" "$APP/Contents/MacOS/duckplus-quack1"
 codesign --force --options runtime --timestamp \
   --entitlements scripts/DuckPlus.entitlements \
   --sign "$SIGN_ID" "$APP"

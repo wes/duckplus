@@ -54,6 +54,8 @@ The session behaves like any database connection: temp tables, `SET` and `USE` c
 
 Endpoints use `quack:host[:port]` (default port 9494). `localhost` uses plain HTTP and other hosts default to HTTPS. Turn on **Plain HTTP** for servers on a private network.
 
+**Works with DuckDB 1.x and 2.x servers.** The Quack protocol changed incompatibly with DuckDB 2.0, and neither side can talk across the line. DuckPlus embeds DuckDB 2.x, and when a server turns out to run DuckDB 1.x it switches — transparently, same features — to a bundled helper (`duckplus-quack1`) that embeds DuckDB 1.5.6 and speaks the old protocol.
+
 > Quack is in beta (stable is planned for DuckDB 2.0). Reading attached tables directly (`FROM session.schema.table`) has catalog gaps today, which is why the SQL runs on the server through `quack_query_by_name`. Quack also has no remote cancel yet. Cancel frees the UI at once and moves your next query to a fresh session, while the server finishes the abandoned statement in the background.
 
 ## Try it

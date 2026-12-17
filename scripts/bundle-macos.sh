@@ -8,6 +8,10 @@ cd "$(dirname "$0")/.."
 VERSION=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
 APP=target/bundle/DuckPlus.app
 
+# The DuckDB 1.x helper builds standalone (its duckdb crate version would
+# unify with the app's in a shared workspace; see crates/quack1/Cargo.toml).
+HELPER_MANIFEST=crates/quack1/Cargo.toml
+
 if [[ "${1:-}" == "--universal" ]]; then
   rustup target add aarch64-apple-darwin x86_64-apple-darwin >/dev/null
   # Use rustup's toolchain by path, which has both targets; a Homebrew
@@ -16,19 +20,28 @@ if [[ "${1:-}" == "--universal" ]]; then
   export RUSTC="$SYSROOT/bin/rustc"
   "$SYSROOT/bin/cargo" build --release --target aarch64-apple-darwin
   "$SYSROOT/bin/cargo" build --release --target x86_64-apple-darwin
+  "$SYSROOT/bin/cargo" build --release --target aarch64-apple-darwin --manifest-path "$HELPER_MANIFEST"
+  "$SYSROOT/bin/cargo" build --release --target x86_64-apple-darwin --manifest-path "$HELPER_MANIFEST"
   BIN=target/bundle/duckplus-universal
+  HELPER=target/bundle/duckplus-quack1-universal
   mkdir -p target/bundle
   lipo -create -output "$BIN" \
     target/aarch64-apple-darwin/release/duckplus \
     target/x86_64-apple-darwin/release/duckplus
+  lipo -create -output "$HELPER" \
+    crates/quack1/target/aarch64-apple-darwin/release/duckplus-quack1 \
+    crates/quack1/target/x86_64-apple-darwin/release/duckplus-quack1
 else
   cargo build --release
+  cargo build --release --manifest-path "$HELPER_MANIFEST"
   BIN=target/release/duckplus
+  HELPER=crates/quack1/target/release/duckplus-quack1
 fi
 
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN" "$APP/Contents/MacOS/DuckPlus"
+cp "$HELPER" "$APP/Contents/MacOS/duckplus-quack1"
 
 # Icon: 1024px master -> .icns
 ICONSET=target/bundle/DuckPlus.iconset

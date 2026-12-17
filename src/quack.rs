@@ -26,6 +26,10 @@ use duckdb::vtab::arrow::{ArrowBatchRegistration, ArrowVTab};
 use duckdb::{AccessMode, Config, Connection, InterruptHandle};
 use serde::{Deserialize, Serialize};
 
+/// DuckDB 1.x servers, reached through the `duckplus-quack1` helper process.
+#[path = "quack_v1.rs"]
+mod v1;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum TlsMode {
     /// Let Quack decide: plain HTTP for localhost, HTTPS everywhere else.
@@ -139,6 +143,11 @@ static LOCAL: LazyLock<Mutex<HashMap<(PathBuf, bool), Weak<Inner>>>> =
 struct Inner {
     /// `None` for a local database file.
     remote: Option<Remote>,
+    /// `Some` when the server runs DuckDB 1.x: calls go through the helper
+    /// process instead of the embedded 2.x engine (whose quack extension
+    /// cannot talk to 1.x servers). `remote` is `None` then; the embedded
+    /// connections below only stage grid exports.
+    v1: Option<v1::Session>,
     /// Template connection; every user query runs on its own clone so a
     /// cancelled (abandoned) query never blocks the next one.
     base: Mutex<Connection>,
@@ -156,8 +165,19 @@ pub struct ServerInfo {
 }
 
 impl QuackClient {
-    /// Spin up the local engine, load Quack and verify the endpoint + token.
+    /// Connect to a Quack server: the embedded 2.x engine first, and when the
+    /// server turns out to run DuckDB 1.x (whose protocol is incompatible),
+    /// the `duckplus-quack1` helper instead.
     pub fn connect(endpoint: &str, token: &str, tls: TlsMode) -> Result<(Self, ServerInfo)> {
+        match Self::connect_native(endpoint, token, tls) {
+            Err(e) if is_v1_server_error(&e) => Self::connect_v1(endpoint, token, tls)
+                .map_err(|helper| anyhow!("{e}\n\nDuckDB 1.x helper: {helper:#}")),
+            other => other,
+        }
+    }
+
+    /// Spin up the local engine, load Quack and verify the endpoint + token.
+    fn connect_native(endpoint: &str, token: &str, tls: TlsMode) -> Result<(Self, ServerInfo)> {
         let conn = Connection::open_in_memory().context("failed to start embedded DuckDB")?;
         conn.execute_batch("INSTALL quack; LOAD quack;")
             .context("failed to load the quack extension")?;
@@ -165,6 +185,7 @@ impl QuackClient {
         let client = Self {
             inner: Arc::new(Inner {
                 remote: Some(Remote::new(endpoint, token, tls)),
+                v1: None,
                 base: Mutex::new(conn),
                 meta: Mutex::new(meta),
                 running: Mutex::new(None),
@@ -172,6 +193,25 @@ impl QuackClient {
         };
         let info = client.ping()?;
         client.warm_query_lane();
+        Ok((client, info))
+    }
+
+    /// Connect through the DuckDB 1.x helper process. The embedded engine
+    /// still opens (plain, no quack): it stages already-loaded rows for
+    /// exports.
+    fn connect_v1(endpoint: &str, token: &str, tls: TlsMode) -> Result<(Self, ServerInfo)> {
+        let (session, info) = v1::Session::connect(endpoint, token, tls)?;
+        let conn = Connection::open_in_memory().context("failed to start embedded DuckDB")?;
+        let meta = conn.try_clone()?;
+        let client = Self {
+            inner: Arc::new(Inner {
+                remote: None,
+                v1: Some(session),
+                base: Mutex::new(conn),
+                meta: Mutex::new(meta),
+                running: Mutex::new(None),
+            }),
+        };
         Ok((client, info))
     }
 
@@ -196,6 +236,7 @@ impl QuackClient {
                 Self {
                     inner: Arc::new(Inner {
                         remote: None,
+                        v1: None,
                         base: Mutex::new(conn),
                         meta: Mutex::new(meta),
                         running: Mutex::new(None),
@@ -212,12 +253,26 @@ impl QuackClient {
     }
 
     pub fn is_local(&self) -> bool {
-        self.inner.remote.is_none()
+        self.inner.remote.is_none() && self.inner.v1.is_none()
     }
 
     /// A second handle on the same database with its own connections, so its
     /// queries (and cancels) never interfere with this one's.
     pub fn fork(&self) -> Result<Self> {
+        if let Some(v1) = &self.inner.v1 {
+            let session = v1.fork()?;
+            let conn = Connection::open_in_memory().context("failed to start embedded DuckDB")?;
+            let meta = conn.try_clone()?;
+            return Ok(Self {
+                inner: Arc::new(Inner {
+                    remote: None,
+                    v1: Some(session),
+                    base: Mutex::new(conn),
+                    meta: Mutex::new(meta),
+                    running: Mutex::new(None),
+                }),
+            });
+        }
         let base = self.inner.base.lock().unwrap().try_clone()?;
         let meta = base.try_clone()?;
         Ok(Self {
@@ -227,6 +282,7 @@ impl QuackClient {
                     fresh.attach_ok.store(r.attach_ok.load(Relaxed), Relaxed);
                     fresh
                 }),
+                v1: None,
                 base: Mutex::new(base),
                 meta: Mutex::new(meta),
                 running: Mutex::new(None),
@@ -439,6 +495,9 @@ impl QuackClient {
     /// Run user SQL, with `database` (if any) as the default catalog. Stops
     /// pulling batches once `max_rows` is reached.
     pub fn run(&self, sql: &str, max_rows: usize, database: Option<&str>) -> Result<QueryResult> {
+        if let Some(v1) = &self.inner.v1 {
+            return v1.run(sql, max_rows, database);
+        }
         let started = Instant::now();
         let conn = self.inner.base.lock().unwrap().try_clone()?;
         *self.inner.running.lock().unwrap() = Some(conn.interrupt_handle());
@@ -483,6 +542,10 @@ impl QuackClient {
     /// Interrupt the query in flight. Quack has no remote cancel yet, so the
     /// server may keep computing; callers should abandon the pending result.
     pub fn cancel(&self) {
+        if let Some(v1) = &self.inner.v1 {
+            v1.cancel();
+            return;
+        }
         if let Some(handle) = self.inner.running.lock().unwrap().take() {
             handle.interrupt();
         }
@@ -498,6 +561,9 @@ impl QuackClient {
 
     /// Small helper for metadata lookups: everything comes back as strings.
     pub fn meta_rows(&self, sql: &str) -> Result<Vec<Vec<Option<String>>>> {
+        if let Some(v1) = &self.inner.v1 {
+            return v1.meta_rows(sql);
+        }
         let conn = self.inner.meta.lock().unwrap();
         let read = |q: &str| -> duckdb::Result<Vec<Vec<Option<String>>>> {
             let mut stmt = conn.prepare(&format!("SELECT COLUMNS(*)::VARCHAR FROM ({q})"))?;
@@ -556,6 +622,9 @@ impl QuackClient {
 
     /// Run statements in one transaction: all of them apply, or none do.
     pub fn execute_transaction(&self, statements: &[String]) -> Result<()> {
+        if let Some(v1) = &self.inner.v1 {
+            return v1.execute_transaction(statements);
+        }
         let body = statements.join(";\n");
         if self.is_local() {
             let conn = self.inner.base.lock().unwrap().try_clone()?;
@@ -593,6 +662,9 @@ impl QuackClient {
         target: &ImportTarget,
         progress: &ImportProgress,
     ) -> Result<u64> {
+        if let Some(v1) = &self.inner.v1 {
+            return v1.import_csv(path, target, progress);
+        }
         let default_db = self
             .meta_rows("SELECT current_database()")?
             .into_iter()
@@ -707,6 +779,12 @@ impl QuackClient {
     /// The rows are staged in a temp table in the embedded DuckDB, so DuckDB
     /// writes the CSV and knows each column's exact type for the SQL.
     pub fn export(&self, rows: ExportRows, format: &ExportFormat, path: &Path) -> Result<u64> {
+        // Re-running a query on a 1.x server happens in the helper (which
+        // also writes the file); rows already loaded stage in the embedded
+        // engine as usual.
+        if let (Some(v1), ExportRows::Query { sql, database }) = (&self.inner.v1, &rows) {
+            return v1.export_query(sql, *database, format, path);
+        }
         let conn = self.inner.base.lock().unwrap().try_clone()?;
         let stage = quote_ident(&format!("__duckplus_export_{}", uuid::Uuid::new_v4().simple()));
         let result = (|| -> Result<u64> {
@@ -772,6 +850,9 @@ impl QuackClient {
         dest: &Path,
         done: &AtomicU64,
     ) -> Result<u64> {
+        if let Some(v1) = &self.inner.v1 {
+            return v1.export_tables(tables, format, dest, done);
+        }
         let conn = self.inner.base.lock().unwrap().try_clone()?;
         let mut total = 0;
         match format {
@@ -1126,7 +1207,7 @@ fn write_inserts(
 }
 
 /// One table in a multi-table export, and what to write for it.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TableExport {
     pub rel: Relation,
     /// `CREATE TABLE` (SQL only).
@@ -1136,7 +1217,7 @@ pub struct TableExport {
     pub data: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum TablesFormat {
     /// One script with every selected table.
     Sql { gzip: bool },
@@ -1227,7 +1308,7 @@ impl ImportProgress {
 }
 
 /// Where an imported file lands; `database: None` is the default database.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ImportTarget {
     pub database: Option<String>,
     pub schema: String,
@@ -1386,14 +1467,21 @@ fn clean_quack_error(e: duckdb::Error) -> anyhow::Error {
     // bare 500. Say what that means instead of echoing the status line.
     if msg.contains("HTTP 500") && msg.contains("/quack") {
         return anyhow!(
-            "{msg}\n\nThe server is probably running DuckDB 1.x, which this DuckPlus (DuckDB 2.x) \
-             cannot talk to. Update the database to DuckDB 2.x, or use DuckPlus 0.1.5."
+            "{msg}\n\nThe server is probably running DuckDB 1.x, which the embedded DuckDB 2.x \
+             cannot talk to; DuckPlus normally switches to its DuckDB 1.x helper for such servers."
         );
     }
     anyhow!(msg.to_string())
 }
 
-#[derive(Debug, Clone)]
+/// Whether a connect error looks like a DuckDB 1.x server answering a 2.x
+/// client: its deserializer rejects the hello outright, as a bare HTTP 500.
+fn is_v1_server_error(e: &anyhow::Error) -> bool {
+    let msg = format!("{e:#}");
+    msg.contains("HTTP 500") && msg.contains("/quack")
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Column {
     pub name: String,
     pub type_name: String,
@@ -1533,7 +1621,7 @@ pub struct TableColumn {
     pub data_type: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Relation {
     pub database: String,
     pub schema: String,
@@ -2049,7 +2137,11 @@ mod quack_import_tests {
 /// DUCKPLUS_QUACK=quack:localhost:9598 DUCKPLUS_TOKEN=… cargo test quack_sessions -- --ignored --nocapture
 #[cfg(test)]
 mod quack_session_tests {
-    use super::{QuackClient, TlsMode};
+    use super::{
+        ExportFormat, ExportRows, ImportProgress, ImportTarget, KeyKind, QuackClient, TableExport,
+        TablesFormat, TlsMode, quote_ident,
+    };
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
     use std::time::{Duration, Instant};
 
     fn client() -> QuackClient {
@@ -2155,19 +2247,157 @@ mod quack_session_tests {
         std::fs::remove_dir_all(dir).ok();
     }
 
-    /// Quack cannot talk across the 1.x/2.x line; a 1.x server answers with a
-    /// bare 500 and the error must say what that means.
-    /// DUCKPLUS_QUACK_OLD=quack:localhost:19591 DUCKPLUS_TOKEN=… cargo test quack_old_server -- --ignored
+    /// Quack cannot talk across the 1.x/2.x line, so connect() must fall back
+    /// to the duckplus-quack1 helper for a 1.x server, transparently, and the
+    /// whole client API must work through it. Needs the helper built
+    /// (cargo build --manifest-path crates/quack1/Cargo.toml) and a 1.x
+    /// server, e.g. in a DuckDB 1.5.x CLI kept open:
+    ///   LOAD quack; SELECT * FROM quack_serve('quack:localhost:19591', token := 'sekret');
+    /// DUCKPLUS_QUACK_OLD=quack:localhost:19591 DUCKPLUS_TOKEN=sekret cargo test quack_v1 -- --ignored --nocapture
     #[test]
     #[ignore]
-    fn quack_old_server() {
+    fn quack_v1_roundtrip() {
         let endpoint = std::env::var("DUCKPLUS_QUACK_OLD").unwrap();
         let token = std::env::var("DUCKPLUS_TOKEN").unwrap();
-        let err = match QuackClient::connect(&endpoint, &token, TlsMode::Auto) {
-            Err(e) => format!("{e:#}"),
-            Ok(_) => panic!("connected to a DuckDB 1.x server"),
+        let (client, info) = QuackClient::connect(&endpoint, &token, TlsMode::Auto).unwrap();
+        assert!(info.version.starts_with("v1."), "{}", info.version);
+        assert!(!client.is_local());
+
+        // Query with rows crossing as Arrow IPC, truncation included.
+        let r = client
+            .run("SELECT range AS i, 'it''s' AS s FROM range(5000)", 1200, None)
+            .unwrap();
+        assert_eq!(r.rows, 1200);
+        assert!(r.truncated);
+        assert_eq!(r.cell(1100, 0).as_deref(), Some("1100"));
+        assert_eq!(r.cell(0, 1).as_deref(), Some("it's"));
+        assert_eq!(r.columns[0].type_name, "BIGINT");
+        let ts = client
+            .run("SELECT TIMESTAMPTZ '2024-01-01 10:00:00+00' AS t", 1, None)
+            .unwrap();
+        assert_eq!(ts.cell(0, 0).as_deref(), Some("2024-01-01 10:00:00+00:00"));
+
+        // Metadata, catalog and editing go through the helper too.
+        let cat = client.catalog().unwrap();
+        assert!(!cat.databases.is_empty());
+        assert!(cat.functions.iter().any(|(f, _)| f == "count"));
+        client
+            .run(
+                "CREATE OR REPLACE TABLE v1_edit(id INT PRIMARY KEY, name TEXT); \
+                 INSERT INTO v1_edit VALUES (1, 'a'), (2, 'b'); SELECT 1",
+                10,
+                None,
+            )
+            .unwrap();
+        let rel = client
+            .catalog()
+            .unwrap()
+            .relations
+            .into_iter()
+            .find(|r| r.name == "v1_edit")
+            .unwrap();
+        assert_eq!(
+            client.declared_key(&rel).unwrap(),
+            Some((KeyKind::Primary, vec!["id".to_string()]))
+        );
+        let bad = client.execute_transaction(&[
+            format!("UPDATE {} SET name = 'A' WHERE id = 1", rel.qualified()),
+            "SELECT error('boom')".into(),
+        ]);
+        assert!(bad.is_err());
+        let r = client
+            .run("SELECT name FROM v1_edit WHERE id = 1", 10, None)
+            .unwrap();
+        assert_eq!(r.cell(0, 0).as_deref(), Some("a"), "rolled back");
+        client
+            .execute_transaction(&[format!(
+                "UPDATE {} SET name = 'A' WHERE id = 1",
+                rel.qualified()
+            )])
+            .unwrap();
+
+        // A fork shares the helper process but runs independently.
+        let fork = client.fork().unwrap();
+        assert_eq!(
+            fork.run("SELECT count(*) FROM v1_edit", 10, None)
+                .unwrap()
+                .cell(0, 0)
+                .as_deref(),
+            Some("2")
+        );
+
+        // Cancel doesn't block the next query.
+        let c2 = client.clone();
+        let slow = std::thread::spawn(move || {
+            c2.run(
+                "SELECT sum(a.range * b.range) FROM range(40000) a, range(40000) b",
+                10,
+                None,
+            )
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        client.cancel();
+        let started = Instant::now();
+        assert_eq!(
+            client.run("SELECT 42", 10, None).unwrap().cell(0, 0).as_deref(),
+            Some("42")
+        );
+        assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+        let _ = slow.join();
+
+        // CSV import and both export shapes.
+        let dir = std::env::temp_dir().join(format!("duckplus-v1-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let csv = dir.join("in.csv");
+        std::fs::write(&csv, "id,name\n1,ada\n2,grace\n").unwrap();
+        let target = ImportTarget {
+            database: None,
+            schema: "main".into(),
+            table: format!("v1_import_{}", uuid::Uuid::new_v4().simple()),
         };
-        assert!(err.contains("DuckDB 1.x"), "{err}");
+        let progress = ImportProgress::default();
+        assert_eq!(client.import_csv(&csv, &target, &progress).unwrap(), 2);
+        let out = dir.join("out.csv");
+        let n = client
+            .export(
+                ExportRows::Query {
+                    sql: &format!("SELECT * FROM {} ORDER BY id", quote_ident(&target.table)),
+                    database: None,
+                },
+                &ExportFormat::Csv,
+                &out,
+            )
+            .unwrap();
+        assert_eq!(n, 2);
+        assert!(std::fs::read_to_string(&out).unwrap().contains("grace"));
+        let rel = client
+            .catalog()
+            .unwrap()
+            .relations
+            .into_iter()
+            .find(|r| r.name == target.table)
+            .unwrap();
+        let sql_out = dir.join("out.sql");
+        let done = AtomicU64::new(0);
+        let n = client
+            .export_tables(
+                &[TableExport { rel, structure: true, drop: false, data: true }],
+                &TablesFormat::Sql { gzip: false },
+                &sql_out,
+                &done,
+            )
+            .unwrap();
+        assert_eq!(n, 2);
+        assert_eq!(done.load(Relaxed), 1);
+        assert!(std::fs::read_to_string(&sql_out).unwrap().contains("ada"));
+
+        // Errors come back readable and without the token.
+        let err = client.run("SELEC 1", 10, None).err().unwrap().to_string();
+        assert!(!err.contains(&token), "{err}");
+        client
+            .run(&format!("DROP TABLE {}; DROP TABLE v1_edit; SELECT 1", quote_ident(&target.table)), 1, None)
+            .unwrap();
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// Run a query, pause while the server is restarted, run another.

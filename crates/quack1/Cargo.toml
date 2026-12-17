@@ -1,0 +1,28 @@
+[package]
+name = "duckplus-quack1"
+version = "0.1.0"
+edition = "2024"
+description = "DuckPlus helper that speaks the DuckDB 1.x Quack protocol"
+license = "MIT"
+publish = false
+
+# Standalone on purpose: the duckdb crate numbers DuckDB 2.x as 1.20xxx, so
+# the app's 1.20001 and this crate's 1.10506 are "semver compatible" and a
+# shared workspace would unify them. Built separately (see scripts).
+[workspace]
+
+[[bin]]
+name = "duckplus-quack1"
+path = "src/main.rs"
+
+[dependencies]
+# The last DuckDB 1.x line (1.5.6): its quack extension speaks Quack protocol
+# v1, which DuckDB 2.x servers and clients no longer do. Pinned exactly —
+# a caret range would reach the 1.20xxx (DuckDB 2.x) releases.
+duckdb = { version = "=1.10506.1", features = ["bundled", "vtab-arrow"] }
+arrow-ipc = "58"
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v4"] }
+flate2 = "1"
