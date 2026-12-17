@@ -22,7 +22,7 @@ use duckdb::arrow::array::{Array, RecordBatch};
 use duckdb::arrow::compute::{SortOptions, cast, concat, sort_to_indices};
 use duckdb::arrow::datatypes::{DataType, Schema};
 use duckdb::arrow::util::display::{ArrayFormatter, FormatOptions};
-use duckdb::vtab::arrow::{ArrowVTab, arrow_recordbatch_to_query_params};
+use duckdb::vtab::arrow::{ArrowBatchRegistration, ArrowVTab};
 use duckdb::{AccessMode, Config, Connection, InterruptHandle};
 use serde::{Deserialize, Serialize};
 
@@ -724,12 +724,13 @@ impl QuackClient {
                     }
                     for (i, batch) in r.batches.iter().enumerate() {
                         let sql = if i == 0 {
-                            format!("CREATE TEMP TABLE {stage} AS SELECT * FROM arrow(?, ?)")
+                            format!("CREATE TEMP TABLE {stage} AS SELECT * FROM arrow(?)")
                         } else {
-                            format!("INSERT INTO {stage} SELECT * FROM arrow(?, ?)")
+                            format!("INSERT INTO {stage} SELECT * FROM arrow(?)")
                         };
-                        conn.prepare(&sql)?
-                            .execute(arrow_recordbatch_to_query_params(batch.clone()))?;
+                        // Holds the batch for arrow() until the statement has run.
+                        let registration = ArrowBatchRegistration::new(batch.clone());
+                        conn.prepare(&sql)?.execute([&registration])?;
                     }
                 }
                 ExportRows::Query { sql, database } if self.is_local() => {
@@ -1380,6 +1381,15 @@ fn clean_quack_error(e: duckdb::Error) -> anyhow::Error {
     let msg = msg
         .strip_prefix("IO Error: Failed to send message: ")
         .unwrap_or(msg);
+    // Quack's wire format is incompatible between DuckDB 1.x and 2.x in both
+    // directions, and a 1.x server answers a 2.x client's first request with a
+    // bare 500. Say what that means instead of echoing the status line.
+    if msg.contains("HTTP 500") && msg.contains("/quack") {
+        return anyhow!(
+            "{msg}\n\nThe server is probably running DuckDB 1.x, which this DuckPlus (DuckDB 2.x) \
+             cannot talk to. Update the database to DuckDB 2.x, or use DuckPlus 0.1.5."
+        );
+    }
     anyhow!(msg.to_string())
 }
 
@@ -2143,6 +2153,21 @@ mod quack_session_tests {
         one(&client, &format!("{script}\nSELECT 1"), None);
         assert_eq!(one(&client, "SELECT count(*) FROM exp", None), "50");
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// Quack cannot talk across the 1.x/2.x line; a 1.x server answers with a
+    /// bare 500 and the error must say what that means.
+    /// DUCKPLUS_QUACK_OLD=quack:localhost:19591 DUCKPLUS_TOKEN=… cargo test quack_old_server -- --ignored
+    #[test]
+    #[ignore]
+    fn quack_old_server() {
+        let endpoint = std::env::var("DUCKPLUS_QUACK_OLD").unwrap();
+        let token = std::env::var("DUCKPLUS_TOKEN").unwrap();
+        let err = match QuackClient::connect(&endpoint, &token, TlsMode::Auto) {
+            Err(e) => format!("{e:#}"),
+            Ok(_) => panic!("connected to a DuckDB 1.x server"),
+        };
+        assert!(err.contains("DuckDB 1.x"), "{err}");
     }
 
     /// Run a query, pause while the server is restarted, run another.
