@@ -17,7 +17,7 @@
 # notarization) credentials saved once with:
 #
 #   xcrun notarytool store-credentials duckplus-notary \
-#     --apple-id you@example.com --team-id TEAMID
+#     --apple-id you@example.com --team-id ULMVR3KWCR
 #
 # Override with DUCKPLUS_SIGN_ID="Developer ID Application: …" and
 # DUCKPLUS_NOTARY_PROFILE=name.
@@ -83,9 +83,13 @@ if [[ "$NEW" != "$CURRENT" ]]; then
   echo "==> Bumped $CURRENT → $NEW (committed; pushed with --publish)"
 fi
 
+# Pinned to the team, not just "a Developer ID": the keychain holds more than
+# one, and installed copies (src/update.rs TEAM_ID) refuse an update signed by
+# any other team. JOE DESIGNS LLC — the same team as Spool.
+TEAM="${DUCKPLUS_TEAM_ID:-ULMVR3KWCR}"
 SIGN_ID="${DUCKPLUS_SIGN_ID:-$(security find-identity -v -p codesigning \
-  | grep -m1 -o '"Developer ID Application: [^"]*"' | tr -d '"' || true)}"
-[[ -n "$SIGN_ID" ]] || { echo "No Developer ID Application certificate found in the keychain"; exit 1; }
+  | grep -m1 -o "\"Developer ID Application: [^\"]*($TEAM)\"" | tr -d '"' || true)}"
+[[ -n "$SIGN_ID" ]] || { echo "No \"Developer ID Application: … ($TEAM)\" certificate found in the keychain"; exit 1; }
 PROFILE="${DUCKPLUS_NOTARY_PROFILE:-duckplus-notary}"
 
 VERSION=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)

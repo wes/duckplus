@@ -20,8 +20,10 @@ use semver::Version;
 use sha2::{Digest as _, Sha256};
 
 pub const RELEASES: &str = "https://github.com/wes/duckplus/releases";
-/// The team that signs DuckPlus releases; an update signed by anyone else is refused.
-const TEAM_ID: &str = "288BJX6YHP";
+/// The team that signs DuckPlus releases (JOE DESIGNS LLC, as of 0.2.0); an
+/// update signed by anyone else is refused. 0.1.x pinned a personal team, so
+/// those installs can't self-update across the change and download 0.2.0 by hand.
+const TEAM_ID: &str = "ULMVR3KWCR";
 const CHECK_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
 
 #[derive(Clone, Default)]
