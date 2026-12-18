@@ -42,6 +42,10 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN" "$APP/Contents/MacOS/DuckPlus"
 cp "$HELPER" "$APP/Contents/MacOS/duckplus-quack1"
+# Cargo's own strip silently no-ops when the toolchain's rust-objcopy is
+# broken (missing llvm-tools); strip here so the bundle never ships ~300 MB
+# of symbols. Must happen before signing.
+strip -Sx "$APP/Contents/MacOS/DuckPlus" "$APP/Contents/MacOS/duckplus-quack1"
 
 # Icon: 1024px master -> .icns
 ICONSET=target/bundle/DuckPlus.iconset
